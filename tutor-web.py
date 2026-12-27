@@ -1,6 +1,7 @@
 import io
 import os
 import re
+import requests
 import streamlit as st
 from google import genai
 from google.genai import types
@@ -45,6 +46,26 @@ def get_secret(nome: str) -> str:
     except Exception:
         pass
     return os.getenv(nome, "").strip()
+
+
+def get_materia_url(materia: str) -> str:
+    try:
+        urls = st.secrets.get("MATERIE_URLS", {})
+        if isinstance(urls, dict) and materia in urls:
+            return str(urls[materia]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+@st.cache_data(show_spinner=False, ttl=86400)
+def scarica_pdf_da_url(url: str) -> bytes:
+    resp = requests.get(url, timeout=60, allow_redirects=True)
+    resp.raise_for_status()
+    data = resp.content
+    if not data.startswith(b"%PDF"):
+        raise ValueError("Il link non ha restituito un PDF valido (possibile pagina HTML di conferma/permessi).")
+    return data
 
 
 def verifica_password() -> bool:
@@ -247,7 +268,7 @@ def main():
     with st.sidebar:
         st.header("Materia e filtri")
         materia = st.selectbox("Materia", list(MATERIE.keys()))
-        uploaded_pdf = st.file_uploader("Carica PDF", type=["pdf"])
+        uploaded_pdf = st.file_uploader("Override manuale PDF (opzionale)", type=["pdf"])
         capitolo_txt = st.text_input("Capitolo (opzionale)")
         forza_carbon = st.checkbox("Forza Carbon (salta Neon)")
         modalita_math = st.checkbox("Modalita Math (passaggi)")
@@ -258,15 +279,25 @@ def main():
     pdf_bytes = None
     nome_atteso = MATERIE[materia]
     percorso_locale = risolvi_percorso_pdf(nome_atteso)
+    url_materia = get_materia_url(materia)
 
     if uploaded_pdf is not None:
         pdf_bytes = uploaded_pdf.getvalue()
+        st.caption("Fonte PDF: upload manuale")
     elif os.path.exists(percorso_locale):
         with open(percorso_locale, "rb") as f:
             pdf_bytes = f.read()
+        st.caption(f"Fonte PDF: locale ({nome_atteso})")
+    elif url_materia:
+        try:
+            with st.spinner(f"Scaricamento automatico di {materia}..."):
+                pdf_bytes = scarica_pdf_da_url(url_materia)
+            st.caption("Fonte PDF: cloud (cache)")
+        except Exception as e:
+            st.warning(f"Download automatico fallito per {materia}: {e}")
     else:
         st.warning(
-            f"PDF locale non trovato ({nome_atteso}). Su hosting cloud carica il PDF con l'uploader nella barra laterale."
+            f"PDF non trovato in locale ({nome_atteso}) e nessun link configurato in Secrets[MATERIE_URLS]."
         )
 
     pagine_documento = []
