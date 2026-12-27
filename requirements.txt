@@ -3,3 +3,4 @@ pypdf
 google-genai
 pillow
 streamlit-paste-button
+requests
