@@ -7,10 +7,8 @@ from google import genai
 from google.genai import types
 from PIL import Image
 from pypdf import PdfReader
-from streamlit_paste_button import paste_image_button
 
 # ================= CONFIGURAZIONE =================
-MODELLO_OCR = "gemini-4-hydrogen"
 MODELLO_TEORIA = "gemini-4-neon"
 MODELLO_CALCOLO = "gemini-4-carbon"
 
@@ -83,7 +81,7 @@ def scarica_pdf_da_url(url: str) -> bytes:
         if resp2.content.startswith(b"%PDF"):
             return resp2.content
 
-    raise ValueError("Il link non ha restituito un PDF valido (controlla permessi Drive o conferma download).")
+    raise ValueError("Il link non ha restituito un PDF valido.")
 
 
 def verifica_password() -> bool:
@@ -155,13 +153,14 @@ def estrai_pdf_da_bytes(pdf_bytes: bytes):
     return pagine, capitoli
 
 
-def trova_pagine_rilevanti(pagine, input_utente: str, max_pagine=8, pag_da=None, pag_a=None):
-    righe = [r.strip() for r in input_utente.split("\n") if r.strip()]
+def trova_pagine_rilevanti(pagine, query_testo: str, max_pagine=5, pag_da=None, pag_a=None):
+    if not pagine:
+        return []
+    righe = [r.strip() for r in query_testo.split("\n") if r.strip()]
     if not righe:
         return pagine[:max_pagine]
 
     domanda_text = righe[0].lower()
-    opzioni_text = [r.lower() for r in righe[1:]]
     parole = re.findall(r"\b\w{4,}\b", domanda_text)
     parole_uniq = set(parole)
     coppie = [f"{parole[i]} {parole[i + 1]}" for i in range(len(parole) - 1)]
@@ -179,13 +178,6 @@ def trova_pagine_rilevanti(pagine, input_utente: str, max_pagine=8, pag_da=None,
         for c in coppie:
             if c in tp:
                 score += 20
-        for opz in opzioni_text:
-            opz_p = " ".join(opz.split())
-            if len(opz_p) > 20:
-                score += 50 if opz_p in tp else (10 if opz_p[: len(opz_p) // 2] in tp else 0)
-            else:
-                for w in set(re.findall(r"\b\w{4,}\b", opz_p)):
-                    score += tp.count(w)
         punteggi.append((score, p))
 
     punteggi.sort(key=lambda x: x[0], reverse=True)
@@ -193,83 +185,72 @@ def trova_pagine_rilevanti(pagine, input_utente: str, max_pagine=8, pag_da=None,
     return migliori if migliori else [p[1] for p in punteggi[:max_pagine]]
 
 
-def elabora_domanda(client, domanda: str, pagine, pag_da=None, pag_a=None, usa_carbon=False, usa_math=False):
-    pagine_filtrate = trova_pagine_rilevanti(
-        pagine,
-        domanda,
-        max_pagine=10 if (usa_carbon or usa_math) else 6,
-        pag_da=pag_da,
-        pag_a=pag_a,
-    )
+def riduci_immagine(img: Image.Image, lato_max: int = 1280) -> Image.Image:
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if max(w, h) <= lato_max:
+        return rgb
+    scala = lato_max / float(max(w, h))
+    return rgb.resize((int(w * scala), int(h * scala)), Image.Resampling.LANCZOS)
+
+
+def genera_risposta_chat(
+    client,
+    prompt_utente: str,
+    immagini: list[Image.Image],
+    pagine,
+    pag_da=None,
+    pag_a=None,
+    usa_carbon=False,
+    usa_math=False,
+    modalita_rapida=True,
+):
+    query_ricerca = prompt_utente if prompt_utente.strip() else "esercizio domanda teoria"
+    max_p = 4 if (modalita_rapida and not usa_carbon and not usa_math) else (8 if (usa_carbon or usa_math) else 6)
+    pagine_filtrate = trova_pagine_rilevanti(pagine, query_ricerca, max_pagine=max_p, pag_da=pag_da, pag_a=pag_a)
+
+    # Tronca ogni pagina per ridurre i token in ingresso e velocizzare la risposta
     testo_ristretto = "".join(
-        f"\n--- PAGINA {p['num']} ---\n{p['testo_originale']}\n" for p in pagine_filtrate
+        f"\n--- PAGINA {p['num']} ---\n{p['testo_originale'][:1800]}\n" for p in pagine_filtrate
     )
 
     if usa_math:
         modello, temp = MODELLO_CALCOLO, 0.2
-        prompt = (
-            f"Risolvi l'esercizio passo-passo.\n{REGOLE_ANTI_LATEX}\n"
-            "OPZIONE_ESATTA: [...]\nRISPOSTA: [...]\nCITAZIONE: [...]\n"
-            f"Frammenti: {testo_ristretto}\nEsercizio: {domanda}"
-        )
+        istruzioni = "Risolvi l'esercizio passo-passo con calcoli chiari."
     elif usa_carbon:
         modello, temp = MODELLO_CALCOLO, 0.2
-        prompt = (
-            f"Analizza con deduzione logica.\n{REGOLE_ANTI_LATEX}\n"
-            "OPZIONE_ESATTA: [...]\nRISPOSTA: [...]\nCITAZIONE: [...]\n"
-            f"Frammenti: {testo_ristretto}\nDomanda: {domanda}"
-        )
+        istruzioni = "Analizza con deduzione logica rigorosa."
     else:
         modello, temp = MODELLO_TEORIA, 0.0
-        prompt = (
-            f"Estrai la risposta dai frammenti. Se assente scrivi SOLO FALLBACK_CARBON.\n{REGOLE_ANTI_LATEX}\n"
-            "OPZIONE_ESATTA: [...]\nRISPOSTA: [...]\nCITAZIONE: [...]\n"
-            f"Frammenti: {testo_ristretto}\nDomanda: {domanda}"
+        istruzioni = "Rispondi in modo diretto usando i frammenti. Se manca il dato o serve calcolo complesso, scrivi SOLO FALLBACK_CARBON."
+
+    contenuti = [
+        f"{istruzioni}\n{REGOLE_ANTI_LATEX}\nFrammenti PDF:\n{testo_ristretto}\nRichiesta:\n{prompt_utente or 'Risolvi la domanda nello screenshot.'}"
+    ]
+    contenuti.extend(immagini)
+
+    resp = client.models.generate_content(
+        model=modello,
+        contents=contenuti,
+        config=types.GenerateContentConfig(temperature=temp),
+    )
+    testo = (resp.text or "").strip()
+    modello_usato = modello
+
+    if not modalita_rapida and not usa_math and not usa_carbon and ("FALLBACK_CARBON" in testo or "FALLBACK_ARGON" in testo):
+        contenuti_fb = [
+            f"Fallback logico.\n{REGOLE_ANTI_LATEX}\nFrammenti PDF:\n{testo_ristretto}\nRichiesta:\n{prompt_utente or 'Risolvi la domanda nello screenshot.'}",
+            *immagini,
+        ]
+        resp_fb = client.models.generate_content(
+            model=MODELLO_CALCOLO,
+            contents=contenuti_fb,
+            config=types.GenerateContentConfig(temperature=0.2),
         )
+        testo = (resp_fb.text or "").strip()
+        modello_usato = f"{MODELLO_CALCOLO} (fallback)"
 
-    try:
-        resp = client.models.generate_content(
-            model=modello,
-            contents=prompt,
-            config=types.GenerateContentConfig(temperature=temp),
-        )
-        testo = (resp.text or "").strip()
-        modello_usato = modello
-
-        if not usa_math and not usa_carbon and ("FALLBACK_CARBON" in testo or "FALLBACK_ARGON" in testo):
-            resp_fb = client.models.generate_content(
-                model=MODELLO_CALCOLO,
-                contents=(
-                    f"Fallback logico.\n{REGOLE_ANTI_LATEX}\n"
-                    "OPZIONE_ESATTA: [...]\nRISPOSTA: [...]\nCITAZIONE: [...]\n"
-                    f"Frammenti: {testo_ristretto}\nDomanda: {domanda}"
-                ),
-                config=types.GenerateContentConfig(temperature=0.2),
-            )
-            testo = (resp_fb.text or "").strip()
-            modello_usato = f"{MODELLO_CALCOLO} (fallback)"
-
-        return testo, modello_usato
-    except Exception as e:
-        return f"Errore durante la chiamata IA: {e}", "errore"
-
-
-def render_risposta(testo_risposta: str, domanda: str, modello_usato: str):
-    st.caption(f"Modello: {modello_usato}")
-    if "OPZIONE_ESATTA:" in testo_risposta and "RISPOSTA:" in testo_risposta and "CITAZIONE:" in testo_risposta:
-        parti = testo_risposta.split("RISPOSTA:", 1)
-        opz = parti[0].replace("OPZIONE_ESATTA:", "").strip()
-        sub_parti = parti[1].split("CITAZIONE:", 1)
-        spieg = sub_parti[0].strip()
-        cit = sub_parti[1].strip()
-
-        st.markdown(f"**Opzione / Esito:** {opz}")
-        st.markdown(f"**Domanda:**\n\n{domanda}")
-        st.markdown(f"**Spiegazione:**\n\n{spieg}")
-        st.markdown(f"**Dal testo:** {cit}")
-    else:
-        st.markdown(f"**Domanda:**\n\n{domanda}")
-        st.markdown(testo_risposta)
+    return testo, modello_usato
 
 
 def main():
@@ -283,16 +264,26 @@ def main():
 
     client = genai.Client(api_key=api_key)
 
+    if "messaggi_chat" not in st.session_state:
+        st.session_state["messaggi_chat"] = []
+
     with st.sidebar:
         st.header("Materia e filtri")
         materia = st.selectbox("Materia", list(MATERIE.keys()))
         uploaded_pdf = st.file_uploader("Override manuale PDF (opzionale)", type=["pdf"])
         capitolo_txt = st.text_input("Capitolo (opzionale)")
+        modalita_rapida = st.checkbox("Risposta veloce (1 passaggio)", value=True)
         forza_carbon = st.checkbox("Forza Carbon (salta Neon)")
         modalita_math = st.checkbox("Modalita Math (passaggi)")
-        if st.button("Esci"):
-            st.session_state["autenticato"] = False
-            st.rerun()
+        col_a, col_b = st.columns(2)
+        with col_a:
+            if st.button("Pulisci chat"):
+                st.session_state["messaggi_chat"] = []
+                st.rerun()
+        with col_b:
+            if st.button("Esci"):
+                st.session_state["autenticato"] = False
+                st.rerun()
 
     pdf_bytes = None
     nome_atteso = MATERIE[materia]
@@ -308,15 +299,13 @@ def main():
         st.caption(f"Fonte PDF: locale ({nome_atteso})")
     elif url_materia:
         try:
-            with st.spinner(f"Scaricamento automatico di {materia}..."):
+            with st.spinner(f"Caricamento {materia}..."):
                 pdf_bytes = scarica_pdf_da_url(url_materia)
             st.caption("Fonte PDF: cloud (cache)")
         except Exception as e:
             st.warning(f"Download automatico fallito per {materia}: {e}")
     else:
-        st.warning(
-            f"PDF non trovato in locale ({nome_atteso}) e nessun link configurato in Secrets[MATERIE_URLS]."
-        )
+        st.warning(f"PDF non trovato ({nome_atteso}) e nessun link in Secrets[MATERIE_URLS].")
 
     pagine_documento = []
     capitoli = {}
@@ -332,99 +321,73 @@ def main():
             st.caption(f"Filtro attivo: Capitolo {cap_num} (pagine {pag_da}-{pag_a})")
 
     st.title("AI PDF Tutor")
-    tab_testo, tab_foto = st.tabs(["Domande (Multi-blocco)", "Foto / Screenshot (OCR)"])
 
-    with tab_testo:
-        testo_domande = st.text_area(
-            "Incolla una o piu domande (lascia una riga vuota tra una e l'altra)",
-            height=220,
-        )
-        if st.button("Invia domande", type="primary", disabled=not pagine_documento):
-            blocchi = [b.strip() for b in re.split(r"\n\s*\n", testo_domande.strip()) if b.strip()]
-            for blocco in blocchi:
-                with st.spinner("Analisi in corso..."):
-                    risp, mod = elabora_domanda(
-                        client,
-                        blocco,
-                        pagine_documento,
+    for msg in st.session_state["messaggi_chat"]:
+        with st.chat_message(msg["role"]):
+            for img_bytes in msg.get("images", []):
+                st.image(img_bytes, width=420)
+            if msg.get("content"):
+                st.markdown(msg["content"])
+            if msg.get("meta"):
+                st.caption(msg["meta"])
+
+    input_chat = st.chat_input(
+        "Scrivi qui o incolla screenshot (Ctrl+V) e premi Invio...",
+        accept_file="multiple",
+        file_type=["png", "jpg", "jpeg"],
+        disabled=not pagine_documento,
+    )
+
+    if input_chat is not None:
+        testo_utente = (input_chat.text or "").strip()
+        file_allegati = list(input_chat.files or [])
+
+        immagini_pil = []
+        anteprime_bytes = []
+        for f in file_allegati:
+            raw = f.getvalue()
+            anteprime_bytes.append(raw)
+            immagini_pil.append(riduci_immagine(Image.open(io.BytesIO(raw))))
+
+        st.session_state["messaggi_chat"].append({
+            "role": "user",
+            "content": testo_utente,
+            "images": anteprime_bytes,
+        })
+
+        with st.chat_message("user"):
+            for raw in anteprime_bytes:
+                st.image(raw, width=420)
+            if testo_utente:
+                st.markdown(testo_utente)
+
+        with st.chat_message("assistant"):
+            with st.spinner("Sto pensando..."):
+                try:
+                    risposta, modello_usato = genera_risposta_chat(
+                        client=client,
+                        prompt_utente=testo_utente,
+                        immagini=immagini_pil,
+                        pagine=pagine_documento,
                         pag_da=pag_da,
                         pag_a=pag_a,
                         usa_carbon=forza_carbon,
                         usa_math=modalita_math,
+                        modalita_rapida=modalita_rapida,
                     )
-                with st.container(border=True):
-                    render_risposta(risp, blocco, mod)
+                except Exception as e:
+                    risposta = f"Errore durante la risposta: {e}"
+                    modello_usato = "errore"
 
-    with tab_foto:
-        col_paste, col_up = st.columns(2)
-        with col_paste:
-            st.caption("Da PC: Win+Shift+S, clicca qui e premi Ctrl+V")
-            paste_result = paste_image_button(
-                label="Incolla screenshot (Ctrl+V)",
-                key="paste_ocr",
-            )
-        with col_up:
-            st.caption("Oppure carica file")
-            img_file = st.file_uploader(
-                "Carica screenshot domanda o esercizio",
-                type=["png", "jpg", "jpeg"],
-                label_visibility="collapsed",
-            )
+            st.markdown(risposta)
+            meta = f"Modello: {modello_usato} · Materia: {materia}"
+            st.caption(meta)
 
-        if paste_result.image_data is not None:
-            st.session_state["img_ocr"] = paste_result.image_data.convert("RGB")
-            st.session_state["img_ocr_fonte"] = "Appunti (Ctrl+V)"
-        elif img_file is not None:
-            st.session_state["img_ocr"] = Image.open(img_file).convert("RGB")
-            st.session_state["img_ocr_fonte"] = "File caricato"
-
-        img = st.session_state.get("img_ocr")
-        if img is not None:
-            col_img, col_btn = st.columns([3, 1])
-            with col_img:
-                st.image(img, caption=st.session_state.get("img_ocr_fonte", "Screenshot"), use_container_width=True)
-            with col_btn:
-                if st.button("Pulisci foto"):
-                    st.session_state.pop("img_ocr", None)
-                    st.session_state.pop("img_ocr_fonte", None)
-                    st.rerun()
-
-        if st.button("Leggi e risolvi", type="primary", disabled=(img is None or not pagine_documento)):
-            prompt_ocr = (
-                "Trascrivi fedelmente tutto il testo di questo esercizio matematico o domanda e le sue opzioni. "
-                "Scrivi matrici o formule in modo chiaro come testo senza commenti o LaTeX."
-                if modalita_math
-                else "Trascrivi fedelmente tutto il testo di questa domanda a risposta multipla e le sue opzioni. "
-                "Non aggiungere intestazioni, commenti o formattazioni markdown extra. Solo il testo puro."
-            )
-            try:
-                with st.spinner(f"Lettura OCR ({MODELLO_OCR})..."):
-                    response_ocr = client.models.generate_content(
-                        model=MODELLO_OCR,
-                        contents=[img, prompt_ocr],
-                    )
-                testo_completo = (response_ocr.text or "").strip()
-            except Exception as e:
-                st.error(f"Errore OCR: {e}")
-                testo_completo = ""
-
-            if testo_completo:
-                blocchi = re.split(r"\n\s*(?:\-\-\-\s*\n\s*)?(?=\*?\*?\d{1,3}\.\s)", testo_completo)
-                blocchi = [d.strip() for d in blocchi if len(d.strip()) > 15] or [testo_completo]
-
-                for blocco in blocchi:
-                    with st.spinner("Analisi in corso..."):
-                        risp, mod = elabora_domanda(
-                            client,
-                            blocco,
-                            pagine_documento,
-                            pag_da=pag_da,
-                            pag_a=pag_a,
-                            usa_carbon=forza_carbon,
-                            usa_math=modalita_math,
-                        )
-                    with st.container(border=True):
-                        render_risposta(risp, blocco, mod)
+        st.session_state["messaggi_chat"].append({
+            "role": "assistant",
+            "content": risposta,
+            "meta": meta,
+        })
 
 
 if __name__ == "__main__":
