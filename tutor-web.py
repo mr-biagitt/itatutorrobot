@@ -50,22 +50,40 @@ def get_secret(nome: str) -> str:
 
 def get_materia_url(materia: str) -> str:
     try:
-        urls = st.secrets.get("MATERIE_URLS", {})
-        if isinstance(urls, dict) and materia in urls:
-            return str(urls[materia]).strip()
+        urls = st.secrets["MATERIE_URLS"]
     except Exception:
-        pass
+        return ""
+    try:
+        if materia in urls:
+            return str(urls[materia]).strip()
+        target = materia.strip().lower()
+        for k, v in dict(urls).items():
+            if str(k).strip().lower() == target:
+                return str(v).strip()
+    except Exception:
+        return ""
     return ""
 
 
 @st.cache_data(show_spinner=False, ttl=86400)
 def scarica_pdf_da_url(url: str) -> bytes:
-    resp = requests.get(url, timeout=60, allow_redirects=True)
+    session = requests.Session()
+    headers = {"User-Agent": "Mozilla/5.0"}
+    resp = session.get(url, headers=headers, timeout=60, allow_redirects=True)
     resp.raise_for_status()
     data = resp.content
-    if not data.startswith(b"%PDF"):
-        raise ValueError("Il link non ha restituito un PDF valido (possibile pagina HTML di conferma/permessi).")
-    return data
+    if data.startswith(b"%PDF"):
+        return data
+
+    if "drive.google.com" in url and "id=" in url:
+        file_id = url.split("id=", 1)[1].split("&", 1)[0]
+        confirm_url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+        resp2 = session.get(confirm_url, headers=headers, timeout=60, allow_redirects=True)
+        resp2.raise_for_status()
+        if resp2.content.startswith(b"%PDF"):
+            return resp2.content
+
+    raise ValueError("Il link non ha restituito un PDF valido (controlla permessi Drive o conferma download).")
 
 
 def verifica_password() -> bool:
