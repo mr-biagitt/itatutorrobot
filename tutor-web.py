@@ -287,6 +287,7 @@ def indicizza_paniere_evidenziato(pdf_bytes: bytes):
             corrente["opzioni"].append(pulita)
 
             if score_evid > 0:
+                # Considera solo le righe contigue che hanno un'evidenziazione reale e non sono una nuova domanda
                 parti = [pulita]
                 prev_bbox = bbox
 
@@ -295,11 +296,14 @@ def indicizza_paniere_evidenziato(pdf_bytes: bytes):
                     if re.match(r"^(\d{1,3})[\.\)]\s+", p_txt):
                         break
                     p_bbox = prev_item["bbox"]
-                    if (prev_bbox.y0 - p_bbox.y1) > max(14.0, p_bbox.height * 1.2):
+                    # Se la riga precedente ha checkbox, è quasi certamente un'altra opzione (salvo sia lei stessa la prima riga evidenziata)
+                    if (prev_bbox.y0 - p_bbox.y1) > max(10.0, p_bbox.height * 0.9):
                         break
-                    if prev_item["score_evid"] > 0:
+                    if prev_item["score_evid"] >= 0.25:
                         parti.insert(0, re.sub(r"^[☐□▪•]\s*", "", p_txt).strip())
                         prev_bbox = p_bbox
+                        if re.match(r"^[☐□▪•]\s*", p_txt):
+                            break
                     else:
                         break
 
@@ -308,10 +312,13 @@ def indicizza_paniere_evidenziato(pdf_bytes: bytes):
                     n_txt = next_item["testo"].strip()
                     if re.match(r"^(\d{1,3})[\.\)]\s+", n_txt):
                         break
-                    n_bbox = next_item["bbox"]
-                    if (n_bbox.y0 - prev_bbox.y1) > max(14.0, n_bbox.height * 1.2):
+                    # Se la riga successiva inizia con una checkbox, è un'altra opzione: fermati
+                    if re.match(r"^[☐□▪•]\s*", n_txt):
                         break
-                    if next_item["score_evid"] > 0:
+                    n_bbox = next_item["bbox"]
+                    if (n_bbox.y0 - prev_bbox.y1) > max(10.0, n_bbox.height * 0.9):
+                        break
+                    if next_item["score_evid"] >= 0.25:
                         parti.append(re.sub(r"^[☐□▪•]\s*", "", n_txt).strip())
                         prev_bbox = n_bbox
                     else:
