@@ -253,12 +253,31 @@ def indicizza_paniere_evidenziato(pdf_bytes: bytes):
                     continue
                 bbox = fitz.Rect(line["bbox"])
                 score_evid = _rapporto_sovrapposizione(bbox, aree_evidenziate)
-                righe.append({"testo": txt, "score_evid": score_evid})
+                righe.append({"testo": txt, "score_evid": score_evid, "bbox": bbox})
 
         corrente = None
+        opzione_attiva = None  # {"testo": str, "scores": list[float], "y1": float}
+
+        def chiudi_opzione():
+            nonlocal opzione_attiva
+            if corrente is not None and opzione_attiva is not None:
+                testo_opz = " ".join(opzione_attiva["testo"].split()).strip()
+                if testo_opz:
+                    max_s = max(opzione_attiva["scores"]) if opzione_attiva["scores"] else 0.0
+                    avg_s = sum(opzione_attiva["scores"]) / len(opzione_attiva["scores"]) if opzione_attiva["scores"] else 0.0
+                    corrente["opzioni"].append(testo_opz)
+                    if max_s >= 0.15:
+                        corrente["_cand"].append((testo_opz, max_s * 0.7 + avg_s * 0.3))
+            opzione_attiva = None
+
         for r_item in righe:
-            m_dom = re.match(r"^(\d{1,3})[\.\)]\s+(.+)", r_item["testo"])
+            bbox = r_item["bbox"]
+            txt = r_item["testo"]
+            score_evid = r_item["score_evid"]
+
+            m_dom = re.match(r"^(\d{1,3})[\.\)]\s+(.+)", txt)
             if m_dom:
+                chiudi_opzione()
                 if corrente:
                     corrente["risposta_evidenziata"] = _scegli_risposta_unica(corrente["_cand"])
                     del corrente["_cand"]
@@ -271,20 +290,39 @@ def indicizza_paniere_evidenziato(pdf_bytes: bytes):
                     "risposta_evidenziata": "",
                     "_cand": [],
                 }
-            elif corrente is not None:
-                pulita = re.sub(r"^[☐□▪•]\s*", "", r_item["testo"]).strip()
-                if pulita:
-                    corrente["opzioni"].append(pulita)
-                    if r_item["score_evid"] >= 0.15:
-                        corrente["_cand"].append((pulita, r_item["score_evid"]))
+                continue
 
+            if corrente is None:
+                continue
+
+            ha_checkbox = bool(re.match(r"^[☐□▪•]\s*", txt))
+            pulita = re.sub(r"^[☐□▪•]\s*", "", txt).strip()
+            if not pulita:
+                continue
+
+            # Nuova opzione se ha checkbox oppure se c'è un salto verticale netto rispetto alla riga precedente
+            salto_riga = (
+                opzione_attiva is not None
+                and (bbox.y0 - opzione_attiva["y1"]) > max(6.0, bbox.height * 0.65)
+            )
+
+            if ha_checkbox or salto_riga or opzione_attiva is None:
+                chiudi_opzione()
+                opzione_attiva = {
+                    "testo": pulita,
+                    "scores": [score_evid],
+                    "y1": bbox.y1,
+                }
+            else:
+                opzione_attiva["testo"] += " " + pulita
+                opzione_attiva["scores"].append(score_evid)
+                opzione_attiva["y1"] = max(opzione_attiva["y1"], bbox.y1)
+
+        chiudi_opzione()
         if corrente:
             corrente["risposta_evidenziata"] = _scegli_risposta_unica(corrente["_cand"])
             del corrente["_cand"]
             records.append(corrente)
-
-    doc.close()
-    return records
 
 
 def cerca_in_paniere_indicizzato(records: list[dict], domanda: str, soglia: float = 0.78):
@@ -447,7 +485,11 @@ def main():
 
     with st.sidebar:
         st.header("Materia e filtri")
-        materia = st.selectbox("Materia", list(MATERIE.keys()))
+        OPZIONE_VUOTA = "— Seleziona una materia —"
+        materia = st.selectbox(
+        "Materia",
+        [OPZIONE_VUOTA] + list(MATERIE.keys()),
+        index=0,)
         uploaded_pdf = st.file_uploader("Override dispensa PDF (opzionale)", type=["pdf"])
         uploaded_paniere = st.file_uploader("Override paniere PDF (opzionale)", type=["pdf"])
         capitolo_txt = st.text_input("Capitolo (opzionale)")
@@ -464,6 +506,16 @@ def main():
             if st.button("Esci"):
                 st.session_state["autenticato"] = False
                 st.rerun()
+    if materia == OPZIONE_VUOTA:
+        st.title("AI PDF Tutor")
+        st.info("Seleziona una materia dalla barra laterale per caricare dispensa e paniere.")
+        st.chat_input(
+            "Seleziona prima una materia...",
+            accept_file="multiple",
+            file_type=["png", "jpg", "jpeg"],
+            disabled=True,
+        )
+        return
 
     pdf_materia_bytes, fonte_materia = carica_pdf_materia(
         materia=materia,
