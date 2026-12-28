@@ -1,6 +1,8 @@
+import difflib
 import io
 import os
 import re
+import fitz  # PyMuPDF
 import requests
 import streamlit as st
 from google import genai
@@ -9,6 +11,7 @@ from PIL import Image
 from pypdf import PdfReader
 
 # ================= CONFIGURAZIONE =================
+MODELLO_OCR = "gemini-4-hydrogen"
 MODELLO_TEORIA = "gemini-4-neon"
 MODELLO_CALCOLO = "gemini-4-carbon"
 
@@ -16,6 +19,7 @@ PERCORSO_MATERIE = os.getenv(
     "PERCORSO_MATERIE",
     r"C:\Users\mr_Biagitt\OneDrive\Documents\_UNI-ECampus\MATERIE",
 )
+PERCORSO_PANIERI = os.getenv("PERCORSO_PANIERI", PERCORSO_MATERIE)
 
 MATERIE = {
     "Ricerca Operativa": "RICERCA OPERATIVA.pdf",
@@ -24,6 +28,15 @@ MATERIE = {
     "Sistemi Gestione dei Dati": "SISTEMI PER LA GESTIONE DEI DATI.pdf",
     "Reti di Telecomunicazioni": "RETI TELECOMUNICAZIONI.pdf",
     "Ingegneria del Software": "INGEGNERIA DEL SOFTWARE.pdf",
+}
+
+PANIERI = {
+    "Ricerca Operativa": "PANIERE_RICERCA_OPERATIVA.pdf",
+    "Misure meccaniche e termiche": "PANIERE_MISURE_MECCANICHE_E_TERMICHE.pdf",
+    "Automazione Industriale": "PANIERE_AUTOMAZIONE_INDUSTRIALE.pdf",
+    "Sistemi Gestione dei Dati": "PANIERE_SISTEMI_PER_LA_GESTIONE_DEI_DATI.pdf",
+    "Reti di Telecomunicazioni": "PANIERE_RETI_TELECOMUNICAZIONI.pdf",
+    "Ingegneria del Software": "PANIERE_INGEGNERIA_DEL_SOFTWARE.pdf",
 }
 
 REGOLE_ANTI_LATEX = """
@@ -46,9 +59,9 @@ def get_secret(nome: str) -> str:
     return os.getenv(nome, "").strip()
 
 
-def get_materia_url(materia: str) -> str:
+def get_dict_url(sezione: str, materia: str) -> str:
     try:
-        urls = st.secrets["MATERIE_URLS"]
+        urls = st.secrets[sezione]
     except Exception:
         return ""
     try:
@@ -106,8 +119,38 @@ def verifica_password() -> bool:
     return False
 
 
-def risolvi_percorso_pdf(nome_file: str) -> str:
-    return nome_file if os.path.isabs(nome_file) else os.path.join(PERCORSO_MATERIE, nome_file)
+def risolvi_percorso_pdf(base_dir: str, nome_file: str) -> str:
+    return nome_file if os.path.isabs(nome_file) else os.path.join(base_dir, nome_file)
+
+
+def carica_pdf_materia(
+    materia: str,
+    uploaded_file,
+    mappa_files: dict,
+    base_dir: str,
+    sezione_secrets: str,
+    etichetta: str,
+):
+    if uploaded_file is not None:
+        return uploaded_file.getvalue(), f"{etichetta}: upload manuale"
+
+    nome_atteso = mappa_files.get(materia, "")
+    percorso_locale = risolvi_percorso_pdf(base_dir, nome_atteso) if nome_atteso else ""
+    url_remoto = get_dict_url(sezione_secrets, materia)
+
+    if percorso_locale and os.path.exists(percorso_locale):
+        with open(percorso_locale, "rb") as f:
+            return f.read(), f"{etichetta}: locale ({nome_atteso})"
+
+    if url_remoto:
+        try:
+            with st.spinner(f"Caricamento {etichetta.lower()} di {materia}..."):
+                dati = scarica_pdf_da_url(url_remoto)
+            return dati, f"{etichetta}: cloud (cache)"
+        except Exception as e:
+            st.warning(f"Download {etichetta.lower()} fallito per {materia}: {e}")
+
+    return None, None
 
 
 @st.cache_data(show_spinner=False)
@@ -153,6 +196,142 @@ def estrai_pdf_da_bytes(pdf_bytes: bytes):
     return pagine, capitoli
 
 
+def _e_bianco_o_vuoto(colore) -> bool:
+    if not colore:
+        return True
+    return all(c >= 0.96 for c in colore[:3])
+
+
+def _rapporto_sovrapposizione(bbox: fitz.Rect, aree: list[tuple[fitz.Rect, int]]) -> float:
+    area_box = max(1.0, bbox.width * bbox.height)
+    best = 0.0
+    for rect, peso in aree:
+        inter = bbox & rect
+        if not inter.is_empty:
+            ratio = (inter.width * inter.height) / area_box
+            best = max(best, ratio * peso)
+    return best
+
+
+def _scegli_risposta_unica(opzioni_evidenziate: list[tuple[str, float]]) -> str:
+    """Restituisce UNA sola opzione evidenziata (mai due risposte insieme)."""
+    if not opzioni_evidenziate:
+        return ""
+    ordinate = sorted(opzioni_evidenziate, key=lambda x: x[1], reverse=True)
+    return ordinate[0][0]
+
+
+@st.cache_data(show_spinner=False)
+def indicizza_paniere_evidenziato(pdf_bytes: bytes):
+    """Estrae domande e al massimo UNA risposta evidenziata (qualsiasi colore)."""
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    records = []
+
+    for page_idx, page in enumerate(doc):
+        aree_evidenziate: list[tuple[fitz.Rect, int]] = []
+
+        for annot in page.annots() or []:
+            rect = annot.rect
+            if rect and not rect.is_empty:
+                aree_evidenziate.append((rect, 2))
+
+        for d in page.get_drawings():
+            rect = d.get("rect")
+            fill = d.get("fill")
+            if rect and not rect.is_empty and not _e_bianco_o_vuoto(fill):
+                area_ratio = (rect.width * rect.height) / max(1.0, page.rect.width * page.rect.height)
+                if area_ratio < 0.85:
+                    aree_evidenziate.append((rect, 1))
+
+        righe = []
+        for b_item in page.get_text("dict").get("blocks", []):
+            if b_item.get("type") != 0:
+                continue
+            for line in b_item.get("lines", []):
+                txt = "".join(span.get("text", "") for span in line.get("spans", [])).strip()
+                if not txt:
+                    continue
+                bbox = fitz.Rect(line["bbox"])
+                score_evid = _rapporto_sovrapposizione(bbox, aree_evidenziate)
+                righe.append({"testo": txt, "score_evid": score_evid})
+
+        corrente = None
+        for r_item in righe:
+            m_dom = re.match(r"^(\d{1,3})[\.\)]\s+(.+)", r_item["testo"])
+            if m_dom:
+                if corrente:
+                    corrente["risposta_evidenziata"] = _scegli_risposta_unica(corrente["_cand"])
+                    del corrente["_cand"]
+                    records.append(corrente)
+                corrente = {
+                    "pagina": page_idx + 1,
+                    "numero": m_dom.group(1),
+                    "domanda": m_dom.group(2).strip(),
+                    "opzioni": [],
+                    "risposta_evidenziata": "",
+                    "_cand": [],
+                }
+            elif corrente is not None:
+                pulita = re.sub(r"^[☐□▪•]\s*", "", r_item["testo"]).strip()
+                if pulita:
+                    corrente["opzioni"].append(pulita)
+                    if r_item["score_evid"] >= 0.15:
+                        corrente["_cand"].append((pulita, r_item["score_evid"]))
+
+        if corrente:
+            corrente["risposta_evidenziata"] = _scegli_risposta_unica(corrente["_cand"])
+            del corrente["_cand"]
+            records.append(corrente)
+
+    doc.close()
+    return records
+
+
+def cerca_in_paniere_indicizzato(records: list[dict], domanda: str, soglia: float = 0.78):
+    if not records or not domanda.strip():
+        return None
+
+    q_pulita = " ".join(domanda.lower().split())
+    parole_q = set(re.findall(r"\b\w{4,}\b", q_pulita))
+    best = None
+    best_score = 0.0
+
+    for rec in records:
+        d_pulita = " ".join(rec["domanda"].lower().split())
+        ratio = difflib.SequenceMatcher(None, q_pulita[:300], d_pulita[:300]).ratio()
+        overlap = len(parole_q & set(re.findall(r"\b\w{4,}\b", d_pulita))) / max(1, len(parole_q))
+        score = (ratio * 0.65) + (overlap * 0.35)
+        if q_pulita[:80] in d_pulita or d_pulita[:80] in q_pulita:
+            score = max(score, 0.92)
+        if score > best_score:
+            best_score = score
+            best = {**rec, "score": round(score, 2)}
+
+    if best and best["score"] >= soglia:
+        return best
+    return None
+
+
+def estrai_blocchi_domande(testo: str) -> list[str]:
+    pulito = (testo or "").strip()
+    if not pulito:
+        return []
+    blocchi = re.split(r"\n\s*(?:\-\-\-\s*\n\s*)?(?=\*?\*?\d{1,3}[\.\)]\s)|\n\s*\n+", pulito)
+    blocchi = [b.strip() for b in blocchi if len(b.strip()) > 8]
+    return blocchi or [pulito]
+
+
+def ocr_veloce_immagini(client, immagini: list[Image.Image]) -> list[str]:
+    if not immagini:
+        return []
+    prompt_ocr = (
+        "Trascrivi fedelmente il testo delle domande o esercizi presenti nelle immagini, "
+        "mantenendo le opzioni. Separa domande diverse con una riga vuota. Niente commenti o LaTeX."
+    )
+    resp = client.models.generate_content(model=MODELLO_OCR, contents=[*immagini, prompt_ocr])
+    return estrai_blocchi_domande(resp.text or "")
+
+
 def trova_pagine_rilevanti(pagine, query_testo: str, max_pagine=5, pag_da=None, pag_a=None):
     if not pagine:
         return []
@@ -194,7 +373,7 @@ def riduci_immagine(img: Image.Image, lato_max: int = 1280) -> Image.Image:
     return rgb.resize((int(w * scala), int(h * scala)), Image.Resampling.LANCZOS)
 
 
-def genera_risposta_chat(
+def genera_risposta_dispensa(
     client,
     prompt_utente: str,
     immagini: list[Image.Image],
@@ -209,7 +388,6 @@ def genera_risposta_chat(
     max_p = 4 if (modalita_rapida and not usa_carbon and not usa_math) else (8 if (usa_carbon or usa_math) else 6)
     pagine_filtrate = trova_pagine_rilevanti(pagine, query_ricerca, max_pagine=max_p, pag_da=pag_da, pag_a=pag_a)
 
-    # Tronca ogni pagina per ridurre i token in ingresso e velocizzare la risposta
     testo_ristretto = "".join(
         f"\n--- PAGINA {p['num']} ---\n{p['testo_originale'][:1800]}\n" for p in pagine_filtrate
     )
@@ -270,8 +448,10 @@ def main():
     with st.sidebar:
         st.header("Materia e filtri")
         materia = st.selectbox("Materia", list(MATERIE.keys()))
-        uploaded_pdf = st.file_uploader("Override manuale PDF (opzionale)", type=["pdf"])
+        uploaded_pdf = st.file_uploader("Override dispensa PDF (opzionale)", type=["pdf"])
+        uploaded_paniere = st.file_uploader("Override paniere PDF (opzionale)", type=["pdf"])
         capitolo_txt = st.text_input("Capitolo (opzionale)")
+        soglia_paniere = st.slider("Soglia match paniere", 0.60, 0.95, 0.78, 0.02)
         modalita_rapida = st.checkbox("Risposta veloce (1 passaggio)", value=True)
         forza_carbon = st.checkbox("Forza Carbon (salta Neon)")
         modalita_math = st.checkbox("Modalita Math (passaggi)")
@@ -285,32 +465,39 @@ def main():
                 st.session_state["autenticato"] = False
                 st.rerun()
 
-    pdf_bytes = None
-    nome_atteso = MATERIE[materia]
-    percorso_locale = risolvi_percorso_pdf(nome_atteso)
-    url_materia = get_materia_url(materia)
+    pdf_materia_bytes, fonte_materia = carica_pdf_materia(
+        materia=materia,
+        uploaded_file=uploaded_pdf,
+        mappa_files=MATERIE,
+        base_dir=PERCORSO_MATERIE,
+        sezione_secrets="MATERIE_URLS",
+        etichetta="Dispensa",
+    )
+    pdf_paniere_bytes, fonte_paniere = carica_pdf_materia(
+        materia=materia,
+        uploaded_file=uploaded_paniere,
+        mappa_files=PANIERI,
+        base_dir=PERCORSO_PANIERI,
+        sezione_secrets="PANIERE_URLS",
+        etichetta="Paniere",
+    )
 
-    if uploaded_pdf is not None:
-        pdf_bytes = uploaded_pdf.getvalue()
-        st.caption("Fonte PDF: upload manuale")
-    elif os.path.exists(percorso_locale):
-        with open(percorso_locale, "rb") as f:
-            pdf_bytes = f.read()
-        st.caption(f"Fonte PDF: locale ({nome_atteso})")
-    elif url_materia:
-        try:
-            with st.spinner(f"Caricamento {materia}..."):
-                pdf_bytes = scarica_pdf_da_url(url_materia)
-            st.caption("Fonte PDF: cloud (cache)")
-        except Exception as e:
-            st.warning(f"Download automatico fallito per {materia}: {e}")
+    if fonte_materia:
+        st.caption(fonte_materia)
     else:
-        st.warning(f"PDF non trovato ({nome_atteso}) e nessun link in Secrets[MATERIE_URLS].")
+        st.warning(f"Dispensa non trovata per {materia} (locale, Secrets[MATERIE_URLS] o upload).")
 
-    pagine_documento = []
-    capitoli = {}
-    if pdf_bytes:
-        pagine_documento, capitoli = estrai_pdf_da_bytes(pdf_bytes)
+    if fonte_paniere:
+        st.caption(fonte_paniere)
+    else:
+        st.info(f"Paniere non configurato per {materia}: verrà usata solo la dispensa.")
+
+    pagine_documento, capitoli = estrai_pdf_da_bytes(pdf_materia_bytes) if pdf_materia_bytes else ([], {})
+    paniere_indicizzato = indicizza_paniere_evidenziato(pdf_paniere_bytes) if pdf_paniere_bytes else []
+
+    if paniere_indicizzato:
+        con_risposta = sum(1 for r in paniere_indicizzato if r.get("risposta_evidenziata"))
+        st.caption(f"Paniere indicizzato: {len(paniere_indicizzato)} domande ({con_risposta} con risposta evidenziata)")
 
     pag_da = pag_a = None
     if capitolo_txt.strip().isdigit():
@@ -335,7 +522,7 @@ def main():
         "Scrivi qui o incolla screenshot (Ctrl+V) e premi Invio...",
         accept_file="multiple",
         file_type=["png", "jpg", "jpeg"],
-        disabled=not pagine_documento,
+        disabled=not (pagine_documento or paniere_indicizzato),
     )
 
     if input_chat is not None:
@@ -362,30 +549,59 @@ def main():
                 st.markdown(testo_utente)
 
         with st.chat_message("assistant"):
-            with st.spinner("Sto pensando..."):
+            with st.spinner("Controllo paniere e dispensa..."):
+                blocchi_output = []
+                modelli_usati = []
                 try:
-                    risposta, modello_usato = genera_risposta_chat(
-                        client=client,
-                        prompt_utente=testo_utente,
-                        immagini=immagini_pil,
-                        pagine=pagine_documento,
-                        pag_da=pag_da,
-                        pag_a=pag_a,
-                        usa_carbon=forza_carbon,
-                        usa_math=modalita_math,
-                        modalita_rapida=modalita_rapida,
-                    )
-                except Exception as e:
-                    risposta = f"Errore durante la risposta: {e}"
-                    modello_usato = "errore"
+                    domande = estrai_blocchi_domande(testo_utente)
+                    if immagini_pil:
+                        domande.extend(ocr_veloce_immagini(client, immagini_pil))
+                    if not domande:
+                        domande = [""]
 
-            st.markdown(risposta)
-            meta = f"Modello: {modello_usato} · Materia: {materia}"
+                    for idx, domanda in enumerate(domande, start=1):
+                        intestazione = (
+                            f"**Domanda {idx}:**\n{domanda}\n\n" if len(domande) > 1 and domanda else ""
+                        )
+                        match = (
+                            cerca_in_paniere_indicizzato(paniere_indicizzato, domanda, soglia=soglia_paniere)
+                            if (paniere_indicizzato and domanda)
+                            else None
+                        )
+
+                        if match and match.get("risposta_evidenziata"):
+                            blocchi_output.append(
+                                f"{intestazione}📌 **Risposta da Paniere** (pag. {match['pagina']}, match {match['score']}):\n\n"
+                                f"{match['risposta_evidenziata']}"
+                            )
+                            modelli_usati.append("paniere-evidenziato")
+                        else:
+                            risp, mod = genera_risposta_dispensa(
+                                client=client,
+                                prompt_utente=domanda,
+                                immagini=[],
+                                pagine=pagine_documento,
+                                pag_da=pag_da,
+                                pag_a=pag_a,
+                                usa_carbon=forza_carbon,
+                                usa_math=modalita_math,
+                                modalita_rapida=modalita_rapida,
+                            )
+                            blocchi_output.append(f"{intestazione}{risp}")
+                            modelli_usati.append(mod)
+
+                    risposta_finale = "\n\n---\n\n".join(blocchi_output)
+                    meta = f"Modelli: {', '.join(dict.fromkeys(modelli_usati))} · Materia: {materia}"
+                except Exception as e:
+                    risposta_finale = f"Errore durante la risposta: {e}"
+                    meta = f"Modello: errore · Materia: {materia}"
+
+            st.markdown(risposta_finale)
             st.caption(meta)
 
         st.session_state["messaggi_chat"].append({
             "role": "assistant",
-            "content": risposta,
+            "content": risposta_finale,
             "meta": meta,
         })
 
