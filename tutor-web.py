@@ -231,6 +231,32 @@ def fascia_affidabilita(score: float) -> str:
     return "Low"
 
 
+def _normalizza_testo_domanda(testo: str) -> str:
+    t = (testo or "").lower().strip()
+    t = re.sub(r"^\s*\*{0,2}\d{1,3}[\.\)]\s*", "", t)
+    t = re.sub(r"['’`]", " ", t)
+    return " ".join(t.split())
+
+
+def estrai_domanda_e_opzioni(testo: str) -> tuple[str, list[str]]:
+    """Separa il testo della domanda da eventuali opzioni elencate su righe puntate."""
+    righe = [r.strip() for r in (testo or "").splitlines() if r.strip()]
+    domanda_righe = []
+    opzioni = []
+    for r in righe:
+        if re.match(r"^[☐□▪•\-\*]\s+", r):
+            opz = re.sub(r"^[☐□▪•\-\*]\s+", "", r).strip()
+            if opz:
+                opzioni.append(opz)
+        else:
+            if not opzioni:
+                domanda_righe.append(r)
+            else:
+                opzioni[-1] = f"{opzioni[-1]} {r}".strip()
+    domanda_pulita = " ".join(domanda_righe).strip() or (testo or "").strip()
+    return domanda_pulita, opzioni
+
+
 @st.cache_data(show_spinner=False)
 def indicizza_paniere_evidenziato(pdf_bytes: bytes):
     """Estrae domande e al massimo UNA risposta evidenziata (qualsiasi colore) con score 0.0-1.0."""
@@ -352,18 +378,30 @@ def cerca_in_paniere_indicizzato(records: list[dict], domanda: str, soglia: floa
     if not records or not domanda.strip():
         return None
 
-    q_pulita = " ".join(domanda.lower().split())
+    q_pulita = _normalizza_testo_domanda(domanda)
+    if not q_pulita:
+        return None
+
     parole_q = set(re.findall(r"\b\w{4,}\b", q_pulita))
     best = None
     best_score = 0.0
 
     for rec in records:
-        d_pulita = " ".join(rec["domanda"].lower().split())
-        ratio = difflib.SequenceMatcher(None, q_pulita[:300], d_pulita[:300]).ratio()
-        overlap = len(parole_q & set(re.findall(r"\b\w{4,}\b", d_pulita))) / max(1, len(parole_q))
-        score = (ratio * 0.65) + (overlap * 0.35)
-        if q_pulita[:80] in d_pulita or d_pulita[:80] in q_pulita:
-            score = max(score, 0.92)
+        d_pulita = _normalizza_testo_domanda(rec.get("domanda", ""))
+        if not d_pulita:
+            continue
+
+        ratio_head = difflib.SequenceMatcher(None, q_pulita[:220], d_pulita[:220]).ratio()
+        ratio_tail = difflib.SequenceMatcher(None, q_pulita[-140:], d_pulita[-140:]).ratio()
+        ratio_full = difflib.SequenceMatcher(None, q_pulita[:400], d_pulita[:400]).ratio()
+
+        parole_d = set(re.findall(r"\b\w{4,}\b", d_pulita))
+        overlap = len(parole_q & parole_d) / max(1, len(parole_q))
+
+        score = (ratio_full * 0.45) + (ratio_head * 0.20) + (ratio_tail * 0.20) + (overlap * 0.15)
+        if ratio_full >= 0.92 and ratio_tail >= 0.80:
+            score = max(score, 0.95)
+
         if score > best_score:
             best_score = score
             best = {
@@ -391,7 +429,7 @@ def ocr_veloce_immagini(client, immagini: list[Image.Image]) -> list[str]:
         return []
     prompt_ocr = (
         "Trascrivi fedelmente il testo delle domande o esercizi presenti nelle immagini, "
-        "mantenendo le opzioni. Separa domande diverse con una riga vuota. Niente commenti o LaTeX."
+        "mantenendo le opzioni su righe separate con prefisso '- '. Separa domande diverse con una riga vuota. Niente commenti o LaTeX."
     )
     resp = client.models.generate_content(model=MODELLO_OCR, contents=[*immagini, prompt_ocr])
     return estrai_blocchi_domande(resp.text or "")
@@ -404,7 +442,7 @@ def trova_pagine_rilevanti(pagine, query_testo: str, max_pagine=5, pag_da=None, 
     if not righe:
         return pagine[:max_pagine]
 
-    domanda_text = righe[0].lower()
+    domanda_text = _normalizza_testo_domanda(righe[0])
     parole = re.findall(r"\b\w{4,}\b", domanda_text)
     parole_uniq = set(parole)
     coppie = [f"{parole[i]} {parole[i + 1]}" for i in range(len(parole) - 1)]
@@ -436,6 +474,39 @@ def riduci_immagine(img: Image.Image, lato_max: int = 1280) -> Image.Image:
         return rgb
     scala = lato_max / float(max(w, h))
     return rgb.resize((int(w * scala), int(h * scala)), Image.Resampling.LANCZOS)
+
+
+def scegli_opzione_esatta_da_paniere(client, domanda: str, opzioni: list[str], pagine=None, pag_da=None, pag_a=None) -> str:
+    if not opzioni:
+        return ""
+    contesto = ""
+    if pagine:
+        pagine_filtrate = trova_pagine_rilevanti(pagine, domanda, max_pagine=3, pag_da=pag_da, pag_a=pag_a)
+        contesto = "".join(
+            f"\n--- PAGINA {p['num']} ---\n{p['testo_originale'][:1400]}\n" for p in pagine_filtrate
+        )
+    elenco = "\n".join(f"{i + 1}. {op}" for i, op in enumerate(opzioni))
+    prompt = (
+        "Seleziona l'unica opzione corretta per la domanda usando ESCLUSIVAMENTE l'elenco.\n"
+        "Rispondi solo con il numero dell'opzione (es. 2), senza altro testo.\n\n"
+        f"Domanda: {domanda}\n"
+        f"Opzioni:\n{elenco}"
+    )
+    if contesto:
+        prompt += f"\n\nFrammenti PDF di riferimento:\n{contesto}"
+
+    resp = client.models.generate_content(
+        model=MODELLO_CALCOLO,
+        contents=[prompt],
+        config=types.GenerateContentConfig(temperature=0.0),
+    )
+    raw = (resp.text or "").strip()
+    m = re.search(r"\b([1-9][0-9]?)\b", raw)
+    if m:
+        idx = int(m.group(1)) - 1
+        if 0 <= idx < len(opzioni):
+            return opzioni[idx]
+    return ""
 
 
 def genera_risposta_dispensa(
@@ -644,13 +715,20 @@ def main():
                     if not domande:
                         domande = [""]
 
-                    for idx, domanda in enumerate(domande, start=1):
+                    for idx, blocco_domanda in enumerate(domande, start=1):
+                        domanda_solo_testo, opzioni_estratte = estrai_domanda_e_opzioni(blocco_domanda)
                         intestazione = (
-                            f"**Domanda {idx}:**\n{domanda}\n\n" if len(domande) > 1 and domanda else ""
+                            f"**Domanda {idx}:**\n{blocco_domanda}\n\n"
+                            if len(domande) > 1 and blocco_domanda
+                            else ""
                         )
                         match = (
-                            cerca_in_paniere_indicizzato(paniere_indicizzato, domanda, soglia=soglia_paniere)
-                            if (paniere_indicizzato and domanda)
+                            cerca_in_paniere_indicizzato(
+                                paniere_indicizzato,
+                                domanda_solo_testo,
+                                soglia=soglia_paniere,
+                            )
+                            if (paniere_indicizzato and domanda_solo_testo)
                             else None
                         )
 
@@ -666,31 +744,55 @@ def main():
                         else:
                             header_info = ""
 
+                        # 1. Caso BEST dal paniere
                         if match and match.get("risposta_evidenziata") and match.get("evid_score", 0.0) >= 0.85:
                             blocchi_output.append(
                                 f"{intestazione}📌 **Risposta da Paniere** {header_info}:\n\n"
                                 f"{match['risposta_evidenziata']}"
                             )
                             modelli_usati.append("paniere-evidenziato")
-                        else:
-                            risp, mod = genera_risposta_dispensa(
+                            continue
+
+                        # 2. Caso Medium/Low o nessun match: scelta secca sulle opzioni se presenti
+                        opzioni_disponibili = (
+                            match.get("opzioni") if (match and match.get("opzioni")) else opzioni_estratte
+                        )
+                        if opzioni_disponibili and not modalita_math:
+                            opz_esatta = scegli_opzione_esatta_da_paniere(
                                 client=client,
-                                prompt_utente=domanda,
-                                immagini=[],
+                                domanda=match["domanda"] if match else domanda_solo_testo,
+                                opzioni=opzioni_disponibili,
                                 pagine=pagine_documento,
                                 pag_da=pag_da,
                                 pag_a=pag_a,
-                                usa_carbon=forza_carbon,
-                                usa_math=modalita_math,
-                                modalita_rapida=modalita_rapida,
                             )
-                            if header_info:
+                            if opz_esatta:
+                                label_info = f" {header_info}" if header_info else ""
                                 blocchi_output.append(
-                                    f"{intestazione}🤖 **Risposta da Gemini** {header_info}:\n\n{risp}"
+                                    f"{intestazione}🤖 **Scelta da Gemini**{label_info}:\n\n{opz_esatta}"
                                 )
-                            else:
-                                blocchi_output.append(f"{intestazione}{risp}")
-                            modelli_usati.append(mod)
+                                modelli_usati.append(f"{MODELLO_CALCOLO}-opzione")
+                                continue
+
+                        # 3. Fallback standard sulla dispensa (domande aperte o mod. Math)
+                        risp, mod = genera_risposta_dispensa(
+                            client=client,
+                            prompt_utente=blocco_domanda,
+                            immagini=[],
+                            pagine=pagine_documento,
+                            pag_da=pag_da,
+                            pag_a=pag_a,
+                            usa_carbon=forza_carbon,
+                            usa_math=modalita_math,
+                            modalita_rapida=modalita_rapida,
+                        )
+                        if header_info:
+                            blocchi_output.append(
+                                f"{intestazione}🤖 **Risposta da Gemini** {header_info}:\n\n{risp}"
+                            )
+                        else:
+                            blocchi_output.append(f"{intestazione}{risp}")
+                        modelli_usati.append(mod)
 
                     risposta_finale = "\n\n---\n\n".join(blocchi_output)
                     meta = f"Modelli: {', '.join(dict.fromkeys(modelli_usati))} · Materia: {materia}"
