@@ -213,17 +213,27 @@ def _rapporto_sovrapposizione(bbox: fitz.Rect, aree: list[tuple[fitz.Rect, int]]
     return best
 
 
-def _scegli_risposta_unica(opzioni_evidenziate: list[tuple[str, float]]) -> str:
-    """Restituisce UNA sola opzione evidenziata (mai due risposte insieme)."""
+def _scegli_risposta_unica(opzioni_evidenziate: list[tuple[str, float]]) -> tuple[str, float]:
+    """Restituisce UNA sola opzione evidenziata e il relativo punteggio (0.0 - 1.0)."""
     if not opzioni_evidenziate:
-        return ""
+        return "", 0.0
     ordinate = sorted(opzioni_evidenziate, key=lambda x: x[1], reverse=True)
-    return ordinate[0][0]
+    testo, score = ordinate[0]
+    return testo, round(max(0.0, min(1.0, float(score))), 2)
+
+
+def fascia_affidabilita(score: float) -> str:
+    s = round(max(0.0, min(1.0, float(score))), 2)
+    if s >= 0.85:
+        return "Best"
+    if s >= 0.60:
+        return "Medium"
+    return "Low"
 
 
 @st.cache_data(show_spinner=False)
 def indicizza_paniere_evidenziato(pdf_bytes: bytes):
-    """Estrae domande e al massimo UNA risposta evidenziata (qualsiasi colore)."""
+    """Estrae domande e al massimo UNA risposta evidenziata (qualsiasi colore) con score 0.0-1.0."""
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     records = []
 
@@ -264,7 +274,9 @@ def indicizza_paniere_evidenziato(pdf_bytes: bytes):
             m_dom = re.match(r"^(\d{1,3})[\.\)]\s+(.+)", txt)
             if m_dom:
                 if corrente:
-                    corrente["risposta_evidenziata"] = _scegli_risposta_unica(corrente["_cand"])
+                    risp_evid, score_evid_max = _scegli_risposta_unica(corrente["_cand"])
+                    corrente["risposta_evidenziata"] = risp_evid
+                    corrente["evid_score"] = score_evid_max
                     del corrente["_cand"]
                     records.append(corrente)
                 corrente = {
@@ -273,6 +285,7 @@ def indicizza_paniere_evidenziato(pdf_bytes: bytes):
                     "domanda": m_dom.group(2).strip(),
                     "opzioni": [],
                     "risposta_evidenziata": "",
+                    "evid_score": 0.0,
                     "_cand": [],
                 }
                 continue
@@ -287,7 +300,6 @@ def indicizza_paniere_evidenziato(pdf_bytes: bytes):
             corrente["opzioni"].append(pulita)
 
             if score_evid > 0:
-                # Considera solo le righe contigue che hanno un'evidenziazione reale e non sono una nuova domanda
                 parti = [pulita]
                 prev_bbox = bbox
 
@@ -296,7 +308,6 @@ def indicizza_paniere_evidenziato(pdf_bytes: bytes):
                     if re.match(r"^(\d{1,3})[\.\)]\s+", p_txt):
                         break
                     p_bbox = prev_item["bbox"]
-                    # Se la riga precedente ha checkbox, è quasi certamente un'altra opzione (salvo sia lei stessa la prima riga evidenziata)
                     if (prev_bbox.y0 - p_bbox.y1) > max(10.0, p_bbox.height * 0.9):
                         break
                     if prev_item["score_evid"] >= 0.25:
@@ -312,7 +323,6 @@ def indicizza_paniere_evidenziato(pdf_bytes: bytes):
                     n_txt = next_item["testo"].strip()
                     if re.match(r"^(\d{1,3})[\.\)]\s+", n_txt):
                         break
-                    # Se la riga successiva inizia con una checkbox, è un'altra opzione: fermati
                     if re.match(r"^[☐□▪•]\s*", n_txt):
                         break
                     n_bbox = next_item["bbox"]
@@ -328,7 +338,9 @@ def indicizza_paniere_evidenziato(pdf_bytes: bytes):
                 corrente["_cand"].append((testo_unito, score_evid))
 
         if corrente:
-            corrente["risposta_evidenziata"] = _scegli_risposta_unica(corrente["_cand"])
+            risp_evid, score_evid_max = _scegli_risposta_unica(corrente["_cand"])
+            corrente["risposta_evidenziata"] = risp_evid
+            corrente["evid_score"] = score_evid_max
             del corrente["_cand"]
             records.append(corrente)
 
@@ -336,7 +348,7 @@ def indicizza_paniere_evidenziato(pdf_bytes: bytes):
     return records
 
 
-def cerca_in_paniere_indicizzato(records: list[dict], domanda: str, soglia: float = 0.78):
+def cerca_in_paniere_indicizzato(records: list[dict], domanda: str, soglia: float = 0.72):
     if not records or not domanda.strip():
         return None
 
@@ -354,7 +366,11 @@ def cerca_in_paniere_indicizzato(records: list[dict], domanda: str, soglia: floa
             score = max(score, 0.92)
         if score > best_score:
             best_score = score
-            best = {**rec, "score": round(score, 2)}
+            best = {
+                **rec,
+                "score": round(score, 2),
+                "evid_score": round(float(rec.get("evid_score", 0.0)), 2),
+            }
 
     if best and best["score"] >= soglia:
         return best
@@ -505,7 +521,7 @@ def main():
         uploaded_pdf = st.file_uploader("Override dispensa PDF (opzionale)", type=["pdf"])
         uploaded_paniere = st.file_uploader("Override paniere PDF (opzionale)", type=["pdf"])
         capitolo_txt = st.text_input("Capitolo (opzionale)")
-        soglia_paniere = st.slider("Soglia match paniere", 0.60, 0.95, 0.78, 0.02)
+        soglia_paniere = st.slider("Soglia match paniere", 0.60, 0.95, 0.72, 0.02)
         modalita_rapida = st.checkbox("Risposta veloce (1 passaggio)", value=True)
         forza_carbon = st.checkbox("Forza Carbon (salta Neon)")
         modalita_math = st.checkbox("Modalita Math (passaggi)")
@@ -562,7 +578,11 @@ def main():
 
     if paniere_indicizzato:
         con_risposta = sum(1 for r in paniere_indicizzato if r.get("risposta_evidenziata"))
-        st.caption(f"Paniere indicizzato: {len(paniere_indicizzato)} domande ({con_risposta} con risposta evidenziata)")
+        con_best = sum(1 for r in paniere_indicizzato if r.get("evid_score", 0.0) >= 0.85)
+        st.caption(
+            f"Paniere indicizzato: {len(paniere_indicizzato)} domande "
+            f"({con_risposta} evidenziate, {con_best} Best >= 0.85)"
+        )
 
     pag_da = pag_a = None
     if capitolo_txt.strip().isdigit():
@@ -634,9 +654,21 @@ def main():
                             else None
                         )
 
-                        if match and match.get("risposta_evidenziata"):
+                        if match:
+                            num_dom = match.get("numero", "?")
+                            match_dom = round(float(match.get("score", 0.0)), 2)
+                            match_evid = round(float(match.get("evid_score", 0.0)), 2)
+                            fascia_evid = fascia_affidabilita(match_evid)
+                            header_info = (
+                                f"(pag. {match['pagina']}, dom. {num_dom}, "
+                                f"match {match_dom:.2f}, evid {match_evid:.2f} [{fascia_evid}])"
+                            )
+                        else:
+                            header_info = ""
+
+                        if match and match.get("risposta_evidenziata") and match.get("evid_score", 0.0) >= 0.85:
                             blocchi_output.append(
-                                f"{intestazione}📌 **Risposta da Paniere** (pag. {match['pagina']}, match {match['score']}):\n\n"
+                                f"{intestazione}📌 **Risposta da Paniere** {header_info}:\n\n"
                                 f"{match['risposta_evidenziata']}"
                             )
                             modelli_usati.append("paniere-evidenziato")
@@ -652,7 +684,12 @@ def main():
                                 usa_math=modalita_math,
                                 modalita_rapida=modalita_rapida,
                             )
-                            blocchi_output.append(f"{intestazione}{risp}")
+                            if header_info:
+                                blocchi_output.append(
+                                    f"{intestazione}🤖 **Risposta da Gemini** {header_info}:\n\n{risp}"
+                                )
+                            else:
+                                blocchi_output.append(f"{intestazione}{risp}")
                             modelli_usati.append(mod)
 
                     risposta_finale = "\n\n---\n\n".join(blocchi_output)
