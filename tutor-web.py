@@ -266,7 +266,7 @@ def indicizza_paniere_evidenziato(pdf_bytes: bytes):
                     max_s = max(opzione_attiva["scores"]) if opzione_attiva["scores"] else 0.0
                     avg_s = sum(opzione_attiva["scores"]) / len(opzione_attiva["scores"]) if opzione_attiva["scores"] else 0.0
                     corrente["opzioni"].append(testo_opz)
-                    if max_s >= 0.15:
+                    if max_s >= 0.05:
                         corrente["_cand"].append((testo_opz, max_s * 0.7 + avg_s * 0.3))
             opzione_attiva = None
 
@@ -303,7 +303,7 @@ def indicizza_paniere_evidenziato(pdf_bytes: bytes):
             # Nuova opzione se ha checkbox oppure se c'è un salto verticale netto rispetto alla riga precedente
             salto_riga = (
                 opzione_attiva is not None
-                and (bbox.y0 - opzione_attiva["y1"]) > max(6.0, bbox.height * 0.65)
+                and (bbox.y0 - opzione_attiva["y1"]) > max(12.0, bbox.height * 1.15)
             )
 
             if ha_checkbox or salto_riga or opzione_attiva is None:
@@ -453,7 +453,7 @@ def genera_risposta_dispensa(
     testo = (resp.text or "").strip()
     modello_usato = modello
 
-    if not modalita_rapida and not usa_math and not usa_carbon and ("FALLBACK_CARBON" in testo or "FALLBACK_ARGON" in testo):
+    if not usa_math and not usa_carbon and ("FALLBACK_CARBON" in testo or "FALLBACK_ARGON" in testo):
         contenuti_fb = [
             f"Fallback logico.\n{REGOLE_ANTI_LATEX}\nFrammenti PDF:\n{testo_ristretto}\nRichiesta:\n{prompt_utente or 'Risolvi la domanda nello screenshot.'}",
             *immagini,
