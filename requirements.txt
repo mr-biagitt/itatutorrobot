@@ -1,5 +1,7 @@
 streamlit
 pypdf
+pymupdf
+numpy
 google-genai
 pillow
 requests
