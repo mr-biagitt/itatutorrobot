@@ -238,6 +238,32 @@ def _normalizza_testo_domanda(testo: str) -> str:
     return " ".join(t.split())
 
 
+def _risposta_compatibile_con_opzioni(risposta: str, opzioni: list[str], soglia: float = 0.55) -> bool:
+    """Verifica che la risposta evidenziata combaci con almeno una delle opzioni disponibili."""
+    if not risposta or not opzioni:
+        return True
+    r_norm = _normalizza_testo_domanda(risposta)
+    if not r_norm:
+        return True
+    r_words = set(re.findall(r"\b\w{4,}\b", r_norm))
+    for op in opzioni:
+        o_norm = _normalizza_testo_domanda(op)
+        if not o_norm:
+            continue
+        if r_norm in o_norm or o_norm in r_norm:
+            return True
+        ratio = difflib.SequenceMatcher(None, r_norm[:240], o_norm[:240]).ratio()
+        o_words = set(re.findall(r"\b\w{4,}\b", o_norm))
+        overlap = (
+            len(r_words & o_words) / max(1, min(len(r_words), len(o_words)))
+            if r_words and o_words
+            else 0.0
+        )
+        if (ratio * 0.6 + overlap * 0.4) >= soglia:
+            return True
+    return False
+
+
 def estrai_domanda_e_opzioni(testo: str) -> tuple[str, list[str]]:
     """Separa il testo della domanda da eventuali opzioni elencate su righe puntate."""
     righe = [r.strip() for r in (testo or "").splitlines() if r.strip()]
@@ -476,7 +502,14 @@ def riduci_immagine(img: Image.Image, lato_max: int = 1280) -> Image.Image:
     return rgb.resize((int(w * scala), int(h * scala)), Image.Resampling.LANCZOS)
 
 
-def scegli_opzione_esatta_da_paniere(client, domanda: str, opzioni: list[str], pagine=None, pag_da=None, pag_a=None) -> str:
+def scegli_opzione_esatta_da_paniere(
+    client,
+    domanda: str,
+    opzioni: list[str],
+    pagine=None,
+    pag_da=None,
+    pag_a=None,
+) -> str:
     if not opzioni:
         return ""
     contesto = ""
@@ -744,8 +777,19 @@ def main():
                         else:
                             header_info = ""
 
-                        # 1. Caso BEST dal paniere
-                        if match and match.get("risposta_evidenziata") and match.get("evid_score", 0.0) >= 0.85:
+                        opzioni_confronto = opzioni_estratte or (match.get("opzioni") if match else [])
+                        match_coerente = bool(
+                            match
+                            and match.get("risposta_evidenziata")
+                            and match.get("evid_score", 0.0) >= 0.85
+                            and _risposta_compatibile_con_opzioni(
+                                match["risposta_evidenziata"],
+                                opzioni_confronto,
+                            )
+                        )
+
+                        # 1. Caso BEST coerente dal paniere
+                        if match_coerente:
                             blocchi_output.append(
                                 f"{intestazione}📌 **Risposta da Paniere** {header_info}:\n\n"
                                 f"{match['risposta_evidenziata']}"
@@ -753,14 +797,14 @@ def main():
                             modelli_usati.append("paniere-evidenziato")
                             continue
 
-                        # 2. Caso Medium/Low o nessun match: scelta secca sulle opzioni se presenti
-                        opzioni_disponibili = (
-                            match.get("opzioni") if (match and match.get("opzioni")) else opzioni_estratte
+                        # 2. Caso Medium/Low, variante incompatibile o nessun match: scelta secca sulle opzioni
+                        opzioni_disponibili = opzioni_estratte or (
+                            match.get("opzioni") if (match and match.get("opzioni")) else []
                         )
                         if opzioni_disponibili and not modalita_math:
                             opz_esatta = scegli_opzione_esatta_da_paniere(
                                 client=client,
-                                domanda=match["domanda"] if match else domanda_solo_testo,
+                                domanda=domanda_solo_testo or (match["domanda"] if match else ""),
                                 opzioni=opzioni_disponibili,
                                 pagine=pagine_documento,
                                 pag_da=pag_da,
@@ -768,8 +812,13 @@ def main():
                             )
                             if opz_esatta:
                                 label_info = f" {header_info}" if header_info else ""
+                                nota_var = (
+                                    " *(variante non allineata alle opzioni del paniere)*"
+                                    if match and match.get("risposta_evidenziata") and not match_coerente
+                                    else ""
+                                )
                                 blocchi_output.append(
-                                    f"{intestazione}🤖 **Scelta da Gemini**{label_info}:\n\n{opz_esatta}"
+                                    f"{intestazione}🤖 **Scelta da Gemini**{label_info}{nota_var}:\n\n{opz_esatta}"
                                 )
                                 modelli_usati.append(f"{MODELLO_CALCOLO}-opzione")
                                 continue
